@@ -95,7 +95,8 @@ public final class PaymosClient {
         query: String = "",
         body: String = ""
     ) -> String {
-        "\(timestamp)\n\(method)\n\(path)\n\(query)\n\(body)"
+        let bodyHash = body.isEmpty ? "" : PaymosCrypto.hexString(PaymosCrypto.sha256(Data(body.utf8)))
+        return "\(timestamp)\n\(method.uppercased())\n\(path)\n\(query)\n\(bodyHash)"
     }
 
     public func authorizationHeader(
@@ -107,7 +108,7 @@ public final class PaymosClient {
     ) -> String {
         let msg = Self.buildStringToSign(timestamp: timestamp, method: method, path: path, query: query, body: body)
         let sig = PaymosCrypto.hmacSHA256(key: Data(apiSecret.utf8), message: Data(msg.utf8)).base64EncodedString()
-        return "Paymos \(apiKey):\(sig)"
+        return "HMAC-SHA256 \(apiKey):\(sig)"
     }
 
     public static func verifyWebhookSignature(
@@ -172,7 +173,7 @@ public final class PaymosClient {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue(authorizationHeader(timestamp: ts, method: method, path: path, body: body), forHTTPHeaderField: "Authorization")
-        req.setValue(String(ts), forHTTPHeaderField: "X-Paymos-Timestamp")
+        req.setValue(String(ts), forHTTPHeaderField: "X-Request-Timestamp")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if !body.isEmpty {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
