@@ -56,6 +56,18 @@ public struct PaymosInvoice: Decodable, Equatable {
     }
 }
 
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 /// Official Swift client for the Paymos Merchant API (https://paymos.io/docs/server-sdks).
 public final class PaymosClient {
     public static let defaultBaseURL = "https://api.paymos.io"
@@ -65,16 +77,24 @@ public final class PaymosClient {
         "OPTIMISM", "BASE", "TON", "AVAX", "SOL", "NEAR", "SUI", "PLASMA"
     ]
 
+    private static let noRedirectDelegate = NoRedirectDelegate()
+
+    internal static let defaultSession: URLSession = URLSession(
+        configuration: .ephemeral,
+        delegate: noRedirectDelegate,
+        delegateQueue: nil
+    )
+
     public let apiKey: String
     public let baseURL: String
     private let apiSecret: String
-    private let session: URLSession
+    internal let session: URLSession
 
     public init(
         apiKey: String,
         apiSecret: String,
         baseURL: String = PaymosClient.defaultBaseURL,
-        session: URLSession = .shared
+        session: URLSession? = nil
     ) throws {
         guard !Self.containsControlOrNewline(apiKey), !Self.containsControlOrNewline(apiSecret) else {
             throw PaymosError.invalidConfiguration("PaymosClient apiKey and apiSecret must not contain CR, LF, or NUL characters.")
@@ -87,7 +107,24 @@ public final class PaymosClient {
         self.apiKey = trimmedKey
         self.apiSecret = trimmedSecret
         self.baseURL = try Self.validateBaseURL(baseURL)
-        self.session = session
+        self.session = session ?? Self.defaultSession
+    }
+
+    internal static func evaluateDefaultRedirect(
+        task: URLSessionTask,
+        response: HTTPURLResponse,
+        newRequest: URLRequest
+    ) async -> URLRequest? {
+        await withCheckedContinuation { continuation in
+            noRedirectDelegate.urlSession(
+                defaultSession,
+                task: task,
+                willPerformHTTPRedirection: response,
+                newRequest: newRequest
+            ) { redirected in
+                continuation.resume(returning: redirected)
+            }
+        }
     }
 
     public static func buildStringToSign(
@@ -265,6 +302,9 @@ public final class PaymosClient {
         guard !containsControlOrNewline(raw) else {
             throw PaymosError.invalidConfiguration("PaymosClient baseURL must not contain CR, LF, or NUL characters.")
         }
+        guard !raw.utf8.contains(0x25) else {
+            throw PaymosError.invalidConfiguration("PaymosClient baseURL must not contain percent-encoding ('%').")
+        }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             return Self.defaultBaseURL
@@ -275,11 +315,7 @@ public final class PaymosClient {
         guard !hasDisallowedByte else {
             throw PaymosError.invalidConfiguration("PaymosClient baseURL must not contain whitespace, control characters, userinfo, query, fragment, or backslashes.")
         }
-        var normalized = trimmed
-        while normalized.hasSuffix("/") {
-            normalized.removeLast()
-        }
-        guard let components = URLComponents(string: normalized),
+        guard let components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(),
               scheme == "https",
               let rawHost = components.host,
@@ -290,6 +326,10 @@ public final class PaymosClient {
               components.fragment == nil else {
             throw PaymosError.invalidConfiguration("PaymosClient baseURL must use the https:// scheme with a non-empty host.")
         }
+        guard components.path.isEmpty || components.path == "/" else {
+            throw PaymosError.invalidConfiguration("PaymosClient baseURL must not include a path.")
+        }
+        let normalized = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
         if let port = components.port, !(1...65535).contains(port) {
             throw PaymosError.invalidConfiguration("PaymosClient baseURL port must be in range 1..65535.")
         }
@@ -397,6 +437,13 @@ public final class PaymosClient {
         }
         guard let http = response as? HTTPURLResponse else {
             throw PaymosError.invalidResponse("Non-HTTP response")
+        }
+        if (300...399).contains(http.statusCode) {
+            let responseBody = String(data: data, encoding: .utf8) ?? ""
+            throw PaymosError.httpError(
+                statusCode: http.statusCode,
+                body: responseBody.isEmpty ? "HTTP redirects are not allowed (\(http.statusCode))." : responseBody
+            )
         }
         guard (200...299).contains(http.statusCode) else {
             throw PaymosError.httpError(statusCode: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
